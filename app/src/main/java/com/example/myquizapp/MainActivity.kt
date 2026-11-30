@@ -1,18 +1,22 @@
 package com.example.myquizapp
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.ActionBar
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -23,6 +27,12 @@ import java.util.Locale
 data class QaPair(
     val question: String,
     val answer: String
+)
+
+private data class SectionInfo(
+    val name: String,
+    val total: Int,
+    val hash: String
 )
 
 class MainActivity : AppCompatActivity() {
@@ -37,11 +47,16 @@ class MainActivity : AppCompatActivity() {
         const val KEY_DECK_INDEX = "deckIndex"
         const val KEY_DECK_CURRENT = "deckCurrentQuestion"
         const val KEY_LAST_UPDATED = "lastUpdatedMillis"
+        const val KEY_CURRENT_SECTION = "currentSection"
+        const val KEY_SECTIONS = "knownSections"
+        const val KEY_SECTION_HASH = "sectionHash"
 
-        const val REMOTE_URL = "https://interviewasker.usachborodach.ru/qanda"
-        const val CACHE_FILE = "qanda.json"
+        const val BASE_URL = "https://interviewasker.usachborodach.ru"
+        const val API_SECTIONS = "$BASE_URL/api/sections"
+        const val DEFAULT_SECTION = "kubernetes"
+
         const val CONNECT_TIMEOUT_MS = 5_000
-        const val READ_TIMEOUT_MS = 10_000
+        const val READ_TIMEOUT_MS = 15_000
     }
 
     private lateinit var qaPairs: List<QaPair>
@@ -51,10 +66,15 @@ class MainActivity : AppCompatActivity() {
     private var deck: List<QaPair> = emptyList()
     private var deckIndex = 0
 
+    // Список разделов с сервера (последний успешный /api/sections)
+    private var sections: List<SectionInfo> = emptyList()
+    private var currentSection: String = DEFAULT_SECTION
+
     private lateinit var textView: TextView
     private lateinit var button: Button
     private lateinit var buttonBack: Button
     private lateinit var updatedLabel: TextView
+    private lateinit var sectionChip: TextView
     private lateinit var markwon: Markwon
 
     private var currentQuestion: String = ""
@@ -70,12 +90,16 @@ class MainActivity : AppCompatActivity() {
         buttonBack = findViewById(R.id.buttonBack)
 
         setupActionBar()
+        currentSection = deckPrefs().getString(KEY_CURRENT_SECTION, DEFAULT_SECTION)
+            ?: DEFAULT_SECTION
+        updateSectionChip()
+        sectionChip.setOnClickListener { showSectionChooser() }
 
         markwon = buildMarkwon()
         updateUpdatedLabel()
 
         // 1. Мгновенно: кеш → assets → пусто
-        qaPairs = loadFromCache() ?: loadFromAssets() ?: emptyList()
+        qaPairs = loadFromCache(currentSection) ?: loadFromAssets(currentSection) ?: emptyList()
         initDeck(qaPairs)
 
         button.setOnClickListener {
@@ -113,7 +137,7 @@ class MainActivity : AppCompatActivity() {
             showCurrentQuestion()
         }
 
-        // 2. В фоне: обновить кеш с сервера (только на Wi-Fi)
+        // 2. В фоне: сверить хеши разделов и докачать недостающие (только на Wi-Fi)
         refreshFromNetwork()
     }
 
@@ -135,6 +159,7 @@ class MainActivity : AppCompatActivity() {
         val custom = LayoutInflater.from(themedContext)
             .inflate(R.layout.actionbar_title, null)
         updatedLabel = custom.findViewById(R.id.actionbarUpdated)
+        sectionChip = custom.findViewById(R.id.actionbarSection)
         supportActionBar?.apply {
             setDisplayShowTitleEnabled(false)
             setDisplayShowCustomEnabled(true)
@@ -148,9 +173,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ─── Разделы ────────────────────────────────────────────────────────────
+
+    private fun updateSectionChip() {
+        sectionChip.text = currentSection
+    }
+
     private fun updateUpdatedLabel() {
-        val updated = getSharedPreferences(DECK_PREFS, Context.MODE_PRIVATE)
-            .getLong(KEY_LAST_UPDATED, 0L)
+        val updated = deckPrefs()
+            .getLong(sectionKey(KEY_LAST_UPDATED), 0L)
         val text = if (updated > 0L) {
             val formatted = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
                 .format(Date(updated))
@@ -161,14 +192,80 @@ class MainActivity : AppCompatActivity() {
         updatedLabel.text = text
     }
 
+    private fun showSectionChooser() {
+        val names = (sections.map { it.name } + knownSections() +
+            listOf(currentSection, DEFAULT_SECTION))
+            .distinct()
+            .sortedBy { it.lowercase(Locale.ROOT) }
+        if (names.isEmpty()) return
+
+        val labels = names.map { name ->
+            val total = sections.firstOrNull { it.name == name }?.total
+            if (total != null) "$name ($total)" else name
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.select_section)
+            .setSingleChoiceItems(labels, names.indexOf(currentSection)) { dialog, which ->
+                dialog.dismiss()
+                selectSection(names[which])
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun selectSection(name: String) {
+        if (name == currentSection) return
+        currentSection = name
+        deckPrefs().edit().putString(KEY_CURRENT_SECTION, name).apply()
+        addKnownSection(name)
+        updateSectionChip()
+        updateUpdatedLabel()
+
+        val cached = loadFromCache(name) ?: loadFromAssets(name)
+        if (cached != null && cached.isNotEmpty()) {
+            qaPairs = cached
+            initDeck(qaPairs)
+            showCurrentQuestion()
+            // сверить хеш раздела и докачать остальные, если есть Wi-Fi
+            refreshFromNetwork()
+        } else {
+            // нет кеша — покажем заглушку и скачаем раздел сразу
+            // (явное переключение не ждёт Wi-Fi)
+            qaPairs = emptyList()
+            deck = emptyList()
+            deckIndex = 0
+            button.isEnabled = false
+            buttonBack.isEnabled = false
+            textView.text = getString(R.string.loading)
+            downloadSectionNow(name)
+        }
+    }
+
+    private fun knownSections(): Set<String> =
+        deckPrefs().getStringSet(KEY_SECTIONS, emptySet()) ?: emptySet()
+
+    private fun addKnownSection(name: String) {
+        deckPrefs().edit()
+            .putStringSet(KEY_SECTIONS, knownSections() + name)
+            .apply()
+    }
+
+    private fun storeSections(list: List<SectionInfo>) {
+        deckPrefs().edit()
+            .putStringSet(KEY_SECTIONS, list.map { it.name }.toSet())
+            .apply()
+    }
+
     // ─── Колода ─────────────────────────────────────────────────────────────
 
     // Восстанавливаем колоду прошлого запуска (пройденные вопросы остаются
     // пройденными), если она совместима с текущим списком. Иначе перемешиваем.
+    // Состояние колоды хранится отдельно для каждого раздела.
     private fun initDeck(pairs: List<QaPair>) {
-        val prefs = getSharedPreferences(DECK_PREFS, Context.MODE_PRIVATE)
+        val prefs = deckPrefs()
         val byQuestion = pairs.associateBy { it.question }
-        val savedOrder = prefs.getString(KEY_DECK_ORDER, null)
+        val savedOrder = prefs.getString(sectionKey(KEY_DECK_ORDER), null)
 
         if (savedOrder != null) {
             val questions = try {
@@ -180,12 +277,13 @@ class MainActivity : AppCompatActivity() {
             val restored = questions.mapNotNull { byQuestion[it] }
             if (restored.isNotEmpty()) {
                 deck = restored
-                val savedCurrent = prefs.getString(KEY_DECK_CURRENT, null)
+                val savedCurrent = prefs.getString(sectionKey(KEY_DECK_CURRENT), null)
                 val fromCurrent = savedCurrent
                     ?.let { q -> restored.indexOfFirst { it.question == q } }
                     ?.takeIf { it >= 0 }
                 deckIndex = fromCurrent
-                    ?: prefs.getInt(KEY_DECK_INDEX, 0).coerceIn(0, restored.size - 1)
+                    ?: prefs.getInt(sectionKey(KEY_DECK_INDEX), 0)
+                        .coerceIn(0, restored.size - 1)
                 return
             }
         }
@@ -198,16 +296,16 @@ class MainActivity : AppCompatActivity() {
     private fun saveDeck() {
         val order = JSONArray()
         deck.forEach { order.put(it.question) }
-        getSharedPreferences(DECK_PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_DECK_ORDER, order.toString())
-            .putInt(KEY_DECK_INDEX, deckIndex)
-            .putString(KEY_DECK_CURRENT, deck.getOrNull(deckIndex)?.question.orEmpty())
+        deckPrefs().edit()
+            .putString(sectionKey(KEY_DECK_ORDER), order.toString())
+            .putInt(sectionKey(KEY_DECK_INDEX), deckIndex)
+            .putString(sectionKey(KEY_DECK_CURRENT), deck.getOrNull(deckIndex)?.question.orEmpty())
             .apply()
     }
 
     private fun showCurrentQuestion() {
         if (deck.isEmpty()) {
-            textView.text = "Список вопросов пуст"
+            textView.text = getString(R.string.no_questions)
             button.isEnabled = false
             buttonBack.isEnabled = false
             return
@@ -267,15 +365,22 @@ class MainActivity : AppCompatActivity() {
 
     // ─── Загрузка ─────────────────────────────────────────────────────────
 
-    private fun loadFromCache(): List<QaPair>? = try {
-        val f = File(filesDir, CACHE_FILE)
+    private fun cacheFileFor(section: String): File =
+        File(filesDir, "cache_${safeFileName(section)}.json")
+
+    private fun safeFileName(name: String): String =
+        name.map { if (it.isLetterOrDigit()) it else '_' }.joinToString("") +
+            '-' + name.hashCode()
+
+    private fun loadFromCache(section: String): List<QaPair>? = try {
+        val f = cacheFileFor(section)
         if (!f.exists()) null else parseQaJson(f.readText(Charsets.UTF_8))
     } catch (e: Exception) {
         null
     }
 
-    private fun loadFromAssets(): List<QaPair>? = try {
-        val json = assets.open(CACHE_FILE)
+    private fun loadFromAssets(section: String): List<QaPair>? = try {
+        val json = assets.open("cache_${safeFileName(section)}.json")
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
         parseQaJson(json)
@@ -296,50 +401,137 @@ class MainActivity : AppCompatActivity() {
 
     // ─── Сеть ─────────────────────────────────────────────────────────────
 
+    // Автоматическое обновление: сначала сверяем хеши разделов из
+    // /api/sections и качаем /api/full-section/<section> только если хеш
+    // текущего раздела изменился (или кеша нет). Плюс тихо докачиваем
+    // разделы без кеша, чтобы переключение было мгновенным.
     private fun refreshFromNetwork() {
         if (!isOnWifi()) return
 
         Thread {
-            val freshPairs = try {
-                val json = httpGet(REMOTE_URL)
-                val pairs = parseQaJson(json)
-                if (pairs.isNotEmpty()) {
-                    writeCache(json)
-                    markUpdated()
-                }
-                pairs
+            val requestedSection = currentSection
+            val fresh = try {
+                fetchSections()
             } catch (e: Exception) {
-                null
-            } ?: return@Thread
+                return@Thread
+            }
 
-            if (freshPairs.isEmpty()) return@Thread
+            val info = fresh.firstOrNull { it.name == requestedSection }
+            val updatedPairs =
+                if (info != null && sectionNeedsUpdate(requestedSection, info.hash)) {
+                    downloadSection(requestedSection, info.hash)
+                } else {
+                    null
+                }
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val wasEmpty = deck.isEmpty()
-                qaPairs = freshPairs
-                rebuildDeck(freshPairs)
-                // Текущий вопрос на экране не трогаем, кроме случая,
-                // когда до обновления показывали пустоту
-                if (wasEmpty && deck.isNotEmpty()) {
-                    showCurrentQuestion()
-                } else {
-                    updateBackButton()
+                sections = fresh
+                storeSections(fresh)
+                updateSectionChip()
+                if (updatedPairs != null && requestedSection == currentSection) {
+                    val wasEmpty = deck.isEmpty()
+                    qaPairs = updatedPairs
+                    rebuildDeck(updatedPairs)
+                    // Текущий вопрос на экране не трогаем, кроме случая,
+                    // когда до обновления показывали пустоту
+                    if (wasEmpty && deck.isNotEmpty()) {
+                        showCurrentQuestion()
+                    } else {
+                        updateBackButton()
+                    }
+                    updateUpdatedLabel()
                 }
-                updateUpdatedLabel()
+            }
+
+            for (s in fresh) {
+                if (s.name != requestedSection && sectionNeedsUpdate(s.name, s.hash)) {
+                    downloadSection(s.name, s.hash)
+                }
             }
         }.start()
     }
 
-    private fun markUpdated() {
-        getSharedPreferences(DECK_PREFS, Context.MODE_PRIVATE).edit()
-            .putLong(KEY_LAST_UPDATED, System.currentTimeMillis())
+    // Явное скачивание раздела по выбору пользователя — без ограничения Wi-Fi.
+    private fun downloadSectionNow(section: String) {
+        Thread {
+            val hash = try {
+                fetchSections().firstOrNull { it.name == section }?.hash
+            } catch (e: Exception) {
+                null
+            }
+            val pairs = downloadSection(section, hash)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (section != currentSection) return@runOnUiThread
+                if (pairs != null && pairs.isNotEmpty()) {
+                    qaPairs = pairs
+                    initDeck(pairs)
+                    showCurrentQuestion()
+                    updateUpdatedLabel()
+                } else {
+                    textView.text = getString(R.string.no_questions)
+                }
+            }
+        }.start()
+    }
+
+    private fun fetchSections(): List<SectionInfo> {
+        val json = JSONObject(httpGet(API_SECTIONS))
+        if (!json.optBoolean("success", true)) error("sections: success=false")
+        val arr = json.getJSONArray("sections")
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            SectionInfo(
+                name = o.getString("name"),
+                total = o.optInt("total"),
+                hash = o.getString("hash"),
+            )
+        }.sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
+
+    // Скачивает полную выгрузку раздела; кеш и хеш обновляет только при
+    // непустом ответе. Возвращает пары вопрос/ответ или null при ошибке.
+    private fun downloadSection(section: String, hash: String?): List<QaPair>? {
+        val json = try {
+            httpGet("$BASE_URL/api/full-section/${Uri.encode(section)}")
+        } catch (e: Exception) {
+            return null
+        }
+        val pairs = try {
+            parseQaJson(json)
+        } catch (e: Exception) {
+            null
+        }
+        if (pairs.isNullOrEmpty()) return null
+        writeCache(cacheFileFor(section), json)
+        if (hash != null) {
+            deckPrefs().edit().putString(sectionKeyOf(section, KEY_SECTION_HASH), hash).apply()
+            markUpdated(section)
+        }
+        return pairs
+    }
+
+    private fun sectionNeedsUpdate(section: String, hash: String): Boolean =
+        !cacheFileFor(section).exists() ||
+            deckPrefs().getString(sectionKeyOf(section, KEY_SECTION_HASH), null) != hash
+
+    private fun deckPrefs(): SharedPreferences =
+        getSharedPreferences(DECK_PREFS, Context.MODE_PRIVATE)
+
+    // Ключи prefs (и кеш-файлов) — отдельные на каждый раздел
+    private fun sectionKey(base: String): String = sectionKeyOf(currentSection, base)
+
+    private fun sectionKeyOf(section: String, base: String): String = "$base:$section"
+
+    private fun markUpdated(section: String) {
+        deckPrefs().edit()
+            .putLong(sectionKeyOf(section, KEY_LAST_UPDATED), System.currentTimeMillis())
             .apply()
     }
 
-    private fun writeCache(json: String) {
-        val dst = File(filesDir, CACHE_FILE)
-        val tmp = File(filesDir, "$CACHE_FILE.tmp")
+    private fun writeCache(dst: File, json: String) {
+        val tmp = File(dst.parentFile, "${dst.name}.tmp")
         tmp.writeText(json, Charsets.UTF_8)
         if (!tmp.renameTo(dst)) {
             dst.writeText(json, Charsets.UTF_8)
@@ -354,6 +546,8 @@ class MainActivity : AppCompatActivity() {
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
+    // Accept-Encoding не ставим вручную: HttpURLConnection сам запрашивает
+    // gzip и прозрачно распаковывает ответ (сжатие включено на nginx).
     private fun httpGet(urlStr: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"

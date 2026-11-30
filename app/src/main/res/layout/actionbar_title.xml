@@ -17,6 +17,27 @@
         android:textSize="18sp"
         android:textStyle="bold" />
 
+    <!-- Компактный переключатель раздела: маленький чип, открывающий
+         диалог со списком всех разделов -->
+    <TextView
+        android:id="@+id/actionbarSection"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:background="@drawable/section_chip"
+        android:clickable="true"
+        android:focusable="true"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxWidth="130dp"
+        android:maxLines="1"
+        android:paddingStart="10dp"
+        android:paddingTop="3dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="3dp"
+        android:textColor="?android:attr/textColorPrimary"
+        android:textSize="12sp" />
+
     <TextView
         android:id="@+id/actionbarUpdated"
         android:layout_width="wrap_content"

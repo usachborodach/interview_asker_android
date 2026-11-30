@@ -5,4 +5,8 @@
     <string name="next_question">Следующий вопрос</string>
     <string name="back">← Назад</string>
     <string name="updated_at">обновлено: %1$s</string>
+    <string name="select_section">Раздел</string>
+    <string name="cancel">Отмена</string>
+    <string name="loading">Загрузка…</string>
+    <string name="no_questions">Список вопросов пуст</string>
 </resources>
