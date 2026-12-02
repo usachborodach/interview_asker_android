@@ -15,7 +15,10 @@ Android-клиент сервиса [interview_asker](https://interviewasker.usa
    докачиваются изменившиеся/отсутствующие (см. «Синхронизация»).
 
 Ответы на вопросы показываются по кнопке, markdown рендерится нативно через
-[Markwon](https://github.com/noties/Markwon) (таблицы, зачёркивания).
+[Markwon](https://github.com/noties/Markwon) (таблицы, зачёркивания). Блоки кода
+подсвечиваются цветом через [Prism4j](https://github.com/noties/prism4j):
+готовые грамматики из `ca.blarg:prism4j-languages` (yaml, json, java, sql, …)
+плюс собственные bash/python в `CodeGrammars.kt`.
 
 ## Разделы
 

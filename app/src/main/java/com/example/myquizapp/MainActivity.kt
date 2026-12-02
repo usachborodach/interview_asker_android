@@ -15,6 +15,9 @@ import androidx.appcompat.app.AppCompatActivity
 import io.noties.markwon.Markwon
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
+import io.noties.markwon.syntax.Prism4jThemeDarkula
+import io.noties.markwon.syntax.SyntaxHighlightPlugin
+import io.noties.prism4j.Prism4j
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -152,6 +155,12 @@ class MainActivity : AppCompatActivity() {
         Markwon.builder(this)
             .usePlugin(StrikethroughPlugin.create())
             .usePlugin(TablePlugin.create(this))
+            .usePlugin(
+                SyntaxHighlightPlugin.create(
+                    Prism4j(CodeGrammars()),
+                    Prism4jThemeDarkula.create(),
+                )
+            )
             .build()
 
     private fun setupActionBar() {

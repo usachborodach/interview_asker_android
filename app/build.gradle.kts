@@ -38,4 +38,16 @@ dependencies {
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:ext-strikethrough:4.6.2")
+
+    // Подсветка синтаксиса в блоках кода (Prism4j).
+    // prism4j-languages — готовые грамматики (yaml, json, java, sql, …);
+    // bash и python объявлены вручную в CodeGrammars.kt
+    implementation("io.noties.markwon:syntax-highlight:4.6.2")
+    implementation("ca.blarg:prism4j-languages:1.0.0")
+}
+
+// prism4j тянет annotations-java5, который дублирует классы из
+// org.jetbrains:annotations (он приходит из kotlin-stdlib) — исключаем
+configurations.all {
+    exclude(group = "org.jetbrains", module = "annotations-java5")
 }
